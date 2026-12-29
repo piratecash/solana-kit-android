@@ -78,6 +78,7 @@ kotlin {
             dependencies {
                 implementation(libs.junit)
                 implementation(libs.mockk)
+                implementation(libs.kotlinx.coroutines.test)
             }
         }
         // Runs on a device only; never part of the published AAR.
