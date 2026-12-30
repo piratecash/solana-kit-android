@@ -11,6 +11,7 @@ import com.solana.networking.postJsonRpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -54,15 +55,26 @@ class FailoverRpcRouter(
         publicOnly: Boolean,
     ): RpcOutcome<R> {
         val body = requestJson.encodeToString(RpcRequest.serializer(), request)
-        // One attempt per key: a slow failure can outlive an earlier key's ban.
-        if (!publicOnly) repeat(keys.size) {
-            val key = keys.nextKey() ?: return@repeat
-            val response = tryKeyed(key, request.method) { postJsonRpc(it, body) } ?: return@repeat
-            val outcome = decode(response, serializer).redactKey(key)
-            val ban = outcome.keyBan() ?: return outcome
-            keys.ban(key, ban)
+        return walk(request.method, maxKeys = if (publicOnly) 0 else keys.size) { url ->
+            decode(postJsonRpc(url, body), serializer)
         }
-        return pacer.paced(request.method) { executePublic(request.method, body, serializer) }
+    }
+
+    /**
+     * Posts a signed transaction with [attempts] counting. [singleKey] limits the walk to one key, then the public
+     * node, which also gets what the key's node answered with anything but success or a refusal of the transaction.
+     */
+    internal suspend fun broadcast(
+        request: RpcRequest,
+        attempts: BroadcastAttempts,
+        singleKey: Boolean,
+    ): RpcOutcome<String> {
+        val body = requestJson.encodeToString(RpcRequest.serializer(), request)
+        val post: suspend (URL) -> RpcOutcome<String> = { url ->
+            decode(attempts.post(url, body), String.serializer()).also { if (it.isRateLimited()) attempts.onNotTaken() }
+        }
+        if (!singleKey) return walk(request.method, keys.size, call = post)
+        return walk(request.method, maxKeys = 1, isFinal = { it.hasResult() || it.isRefusal() }, call = post)
     }
 
     override suspend fun <R> executeBatch(requests: List<RpcRequest>, serializer: KSerializer<R>): BatchOutcome<R> {
@@ -90,11 +102,24 @@ class FailoverRpcRouter(
         when (val outcome = execute(request, resultSerializer)) {
             is RpcOutcome.Success -> RpcResponse(result = outcome.result)
             is RpcOutcome.NodeError -> RpcResponse(error = outcome.error)
-            is RpcOutcome.TransportFailure -> failure(outcome.error.message ?: UNKNOWN_ERROR, retryAfter = null)
-            is RpcOutcome.HttpFailure -> failure(outcome.body, outcome.retryAfter)
-            is RpcOutcome.DecodeFailure -> failure(outcome.message, retryAfter = null)
-            RpcOutcome.RateLimited -> failure(UNKNOWN_ERROR, retryAfter = null)
+            else -> failure(outcome.failureText(), (outcome as? RpcOutcome.HttpFailure)?.retryAfter)
         }
+
+    private suspend fun <R> walk(
+        method: String,
+        maxKeys: Int,
+        isFinal: (RpcOutcome<R>) -> Boolean = { it.keyBan() == null },
+        call: suspend (URL) -> RpcOutcome<R>,
+    ): RpcOutcome<R> {
+        // One attempt per key: a slow failure can outlive an earlier key's ban.
+        repeat(minOf(maxKeys, keys.size)) {
+            val key = keys.nextKey() ?: return@repeat
+            val outcome = tryKeyed(key, method, call)?.redactKey(key) ?: return@repeat
+            if (isFinal(outcome)) return outcome
+            keys.ban(key, outcome.keyBan() ?: TRANSIENT_BAN)
+        }
+        return pacer.paced(method) { callPublic(method, call) }
+    }
 
     /** Null when [block] failed: the key is banned and the failure is reported without the key. */
     private suspend fun <T : Any> tryKeyed(key: String, method: String, block: suspend (URL) -> T): T? {
@@ -110,17 +135,16 @@ class FailoverRpcRouter(
         }
     }
 
-    private suspend fun <R> executePublic(method: String, body: String, serializer: KSerializer<R>): RpcOutcome<R> {
+    private suspend fun <R> callPublic(method: String, call: suspend (URL) -> RpcOutcome<R>): RpcOutcome<R> {
         val url = publicEndpoint.url
-        val response = try {
-            postJsonRpc(url, body)
+        return try {
+            call(url)
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             reportFailure(url, method, error)
-            return RpcOutcome.TransportFailure(error)
+            RpcOutcome.TransportFailure(error)
         }
-        return decode(response, serializer)
     }
 
     private fun <R> decode(response: HttpRpcResponse, serializer: KSerializer<R>): RpcOutcome<R> =
@@ -185,8 +209,6 @@ class FailoverRpcRouter(
     private companion object {
         const val SOURCE = "solana-rpc"
         const val BATCH_METHOD = "batch"
-        const val UNKNOWN_ERROR = "Unknown error"
-        const val HTTP_TOO_MANY_REQUESTS = 429
         val AUTH_BAN = 1.hours
         val RATE_LIMIT_BAN = 60.seconds
         val TRANSIENT_BAN = 30.seconds

@@ -1,7 +1,6 @@
 package io.horizontalsystems.solanakit.transactions
 
 import com.solana.actions.Action
-import com.solana.api.sendRawTransaction
 import com.solana.core.Account
 import com.solana.core.PublicKey
 import org.sol4k.Base58
@@ -35,6 +34,17 @@ import java.time.Instant
 import java.util.Base64
 import java.util.logging.Logger
 
+private val knownSubmittedTransactionMessages = listOf(
+    "already processed",
+    "already been processed",
+    "duplicate signature",
+)
+
+internal fun Throwable.isKnownSubmittedTransactionError(): Boolean {
+    val message = message?.lowercase() ?: return false
+    return knownSubmittedTransactionMessages.any { message.contains(it) }
+}
+
 class TransactionManager(
     address: Address,
     private val storage: TransactionStorage,
@@ -44,6 +54,7 @@ class TransactionManager(
 ) {
 
     private val addressString = Base58.encode(address.publicKey.pubkey)
+    private val broadcaster = TransactionBroadcaster(router)
     private val logger = Logger.getLogger("TransactionManager")
     private val _transactionsFlow = MutableStateFlow<List<FullTransaction>>(listOf())
     val transactionsFlow: StateFlow<List<FullTransaction>> = _transactionsFlow
@@ -227,8 +238,7 @@ class TransactionManager(
             listOf()
         )
 
-        storage.addTransactions(listOf(fullTransaction))
-        notifyTransactionsUpdate(listOf(fullTransaction))
+        recordSent(fullTransaction)
 
         return fullTransaction
     }
@@ -301,8 +311,7 @@ class TransactionManager(
             )
         )
 
-        storage.addTransactions(listOf(fullTransaction))
-        notifyTransactionsUpdate(listOf(fullTransaction))
+        recordSent(fullTransaction)
 
         return fullTransaction
     }
@@ -391,10 +400,21 @@ class TransactionManager(
         }
     }
 
-    private suspend fun sendSignedRawTransaction(signedTransaction: SignedRawSolanaTransaction): String {
-        val transactionHash = rpcAction.api.sendRawTransaction(signedTransaction.raw).getOrThrow()
-        logSignatureMismatch(transactionHash, signedTransaction.signature)
-        return signedTransaction.signature
+    private suspend fun sendSignedRawTransaction(signedTransaction: SignedRawSolanaTransaction): String =
+        broadcaster.send(signedTransaction.base64Encoded, signedTransaction.signature)
+
+    /** The transaction is already out, so a storage failure must not make the send look failed. */
+    private suspend fun recordSent(fullTransaction: FullTransaction) {
+        try {
+            // While a lost answer was looked up, the sync may have stored the landed transaction already.
+            if (storage.storedHashes(listOf(fullTransaction.transaction.hash)).isNotEmpty()) return
+            storage.addTransactions(listOf(fullTransaction))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            logger.warning("Sent transaction was not stored: ${error.message}")
+        }
+        notifyTransactionsUpdate(listOf(fullTransaction))
     }
 
     private fun logSignatureMismatch(actual: String, expected: String) {
@@ -415,11 +435,6 @@ class TransactionManager(
         lastValidBlockHeight = lastValidBlockHeight,
     )
 
-    private fun Throwable.isKnownSubmittedTransactionError(): Boolean {
-        val message = message?.lowercase() ?: return false
-        return knownSubmittedTransactionMessages.any { message.contains(it) }
-    }
-
     private fun Throwable.isExpiredBlockhashError(): Boolean {
         val message = message?.lowercase() ?: return false
         return expiredBlockhashMessages.any { message.contains(it) }
@@ -429,11 +444,6 @@ class TransactionManager(
         filterNot { it.transaction.external }
 
     companion object {
-        private val knownSubmittedTransactionMessages = listOf(
-            "already processed",
-            "already been processed",
-            "duplicate signature",
-        )
         private val expiredBlockhashMessages = listOf(
             "blockhash not found",
             "block height exceeded",

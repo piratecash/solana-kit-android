@@ -25,9 +25,19 @@ import java.util.logging.Logger
 
 /** The SolanaKT model reads neither a null status nor a plain string error. */
 @Serializable
-private class SignatureOutcome(val err: JsonElement? = null)
+internal class SignatureOutcome(val err: JsonElement? = null)
 
 private val signatureOutcomesSerializer = SolanaResponseSerializer(ListSerializer(SignatureOutcome.serializer().nullable))
+
+/** Null when the public node gave no usable answer; a null item when it does not know the [signature]. */
+internal suspend fun FailoverRpcRouter.signatureStatuses(signature: String): List<SignatureOutcome?>? {
+    val request = GetSignatureStatusesRequest(
+        listOf(signature),
+        SignatureStatusRequestConfiguration(searchTransactionHistory = true),
+    )
+    val outcome = execute(request, signatureOutcomesSerializer, publicOnly = true)
+    return (outcome as? RpcOutcome.Success)?.result
+}
 
 class PendingTransactionSyncer(
     private val rpcClient: Api,
@@ -80,12 +90,7 @@ class PendingTransactionSyncer(
 
     /** A node may lack the details of a landed transaction, so only a missing signature status fails it. */
     private suspend fun landedOrExpired(pendingTx: Transaction): Transaction? {
-        val request = GetSignatureStatusesRequest(
-            listOf(pendingTx.hash),
-            SignatureStatusRequestConfiguration(searchTransactionHistory = true),
-        )
-        val outcome = router.execute(request, signatureOutcomesSerializer, publicOnly = true)
-        val statuses = (outcome as? RpcOutcome.Success)?.result ?: return null
+        val statuses = router.signatureStatuses(pendingTx.hash) ?: return null
         val status = statuses.getOrElse(0) { return null }
 
         val error = if (status == null) "BlockHash expired" else status.err?.toString()

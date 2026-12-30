@@ -31,9 +31,11 @@ import io.horizontalsystems.solanakit.network.PublicPacer
 import io.horizontalsystems.solanakit.network.SolanaNetworkErrorListener
 import io.horizontalsystems.solanakit.noderpc.ApiSyncer
 import io.horizontalsystems.solanakit.transactions.PendingTransactionSyncer
+import io.horizontalsystems.solanakit.transactions.TransactionBroadcaster
 import io.horizontalsystems.solanakit.transactions.TransactionFetcher
 import io.horizontalsystems.solanakit.transactions.TransactionManager
 import io.horizontalsystems.solanakit.transactions.TransactionSyncer
+import io.horizontalsystems.solanakit.transactions.rawTransactionSignature
 import io.horizontalsystems.sqlcipher.room.DatabaseKeyMismatchException
 import io.horizontalsystems.sqlcipher.room.DatabaseMigrationConflictException
 import io.horizontalsystems.sqlcipher.room.DatabaseMigrationInProgressException
@@ -51,7 +53,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.sol4k.Base58
-import org.sol4k.Connection
 import org.sol4k.VersionedTransaction
 import java.math.BigDecimal
 import java.time.Instant
@@ -67,11 +68,12 @@ class SolanaKit(
     private val syncManager: SyncManager,
     private val rpcSource: RpcSource,
     private val address: Address,
-    private val router: FailoverRpcRouter,
+    router: FailoverRpcRouter,
 ) : ISyncListener {
 
     private var scope: CoroutineScope? = null
     private val logger = Logger.withTag("SolanaKit")
+    private val broadcaster = TransactionBroadcaster(router)
 
     private val _balanceSyncStateFlow = MutableStateFlow(syncState)
     private val _tokenBalanceSyncStateFlow = MutableStateFlow(tokenBalanceSyncState)
@@ -119,11 +121,10 @@ class SolanaKit(
         val versionedTx = VersionedTransaction.from(base64Encoded)
         val signature = Base58.encode(signer.account.sign(versionedTx.message.serialize()))
         versionedTx.addSignature(signature)
-        val base64WithSignature = Base64.getEncoder().encodeToString(versionedTx.serialize())
+        val signedTransaction = versionedTx.serialize()
+        val base64WithSignature = Base64.getEncoder().encodeToString(signedTransaction)
         val blockHash = transactionManager.latestBlockhash()
-        val transactionHash = router.withDirectUrl("sendTransaction") { url ->
-            Connection(url.toString()).sendTransaction(versionedTx)
-        }
+        val transactionHash = broadcaster.sendDirect(base64WithSignature, rawTransactionSignature(signedTransaction))
         val fullTransaction = FullTransaction(
             transaction = Transaction(
                 hash = transactionHash,
@@ -345,6 +346,13 @@ class SolanaKit(
         class NotStarted : SyncError()
         class NoNetworkConnection : SyncError()
     }
+
+    /**
+     * Thrown by [sendSol], [sendSpl] and [sendRawTransaction]: the broadcast failed and the transaction was not found
+     * afterwards, so it may still land. [signature] is its Base58 id.
+     */
+    class BroadcastUnconfirmed(val signature: String, cause: Throwable) :
+        Exception("Broadcast of $signature unconfirmed", cause)
 
     companion object {
         val baseFeeLamports = 5000

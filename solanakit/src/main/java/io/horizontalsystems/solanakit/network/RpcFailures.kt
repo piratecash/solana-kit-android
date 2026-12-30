@@ -26,6 +26,17 @@ sealed interface BatchOutcome<out R> {
 /** Carries a keyed failure without its cause, whose message may hold the keyed URL. */
 class SolanaKeyedRpcException(message: String) : Exception(message)
 
+private const val UNKNOWN_ERROR = "Unknown error"
+
+/** The message of a failure for callers that get no typed outcome. */
+internal fun RpcOutcome<*>.failureText(): String = when (this) {
+    is RpcOutcome.NodeError -> error.message
+    is RpcOutcome.TransportFailure -> error.message ?: UNKNOWN_ERROR
+    is RpcOutcome.HttpFailure -> body
+    is RpcOutcome.DecodeFailure -> message
+    is RpcOutcome.Success, RpcOutcome.RateLimited -> UNKNOWN_ERROR
+}
+
 private const val REDACTED = "***"
 
 /** The single place that strips an API key from anything a keyed request produced. */
@@ -47,7 +58,18 @@ internal fun <R> RpcOutcome<R>.redactKey(key: String): RpcOutcome<R> = when (thi
 private fun RpcError.redactKey(key: String): RpcError =
     RpcError(code, message.redactKey(key)).also { it.retryAfter = retryAfter }
 
+internal const val HTTP_TOO_MANY_REQUESTS = 429
+
 private val rateLimitMarkers = listOf("rate limit", "quota", "capacity")
 
 internal fun RpcError.isRateLimit(): Boolean =
-    code == 429 || rateLimitMarkers.any { message.contains(it, ignoreCase = true) }
+    code == HTTP_TOO_MANY_REQUESTS || rateLimitMarkers.any { message.contains(it, ignoreCase = true) }
+
+// Failed preflight and failed signature verification: the node answers so before it relays the transaction.
+private val refusalCodes = setOf(-32002, -32003)
+
+internal fun RpcOutcome<*>.hasResult(): Boolean = this is RpcOutcome.Success && result != null
+
+/** The node refused the transaction itself. */
+internal fun RpcOutcome<*>.isRefusal(): Boolean =
+    this is RpcOutcome.NodeError && error.code in refusalCodes && !error.isRateLimit()

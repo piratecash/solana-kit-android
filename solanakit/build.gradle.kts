@@ -78,6 +78,7 @@ kotlin {
             dependencies {
                 implementation(libs.junit)
                 implementation(libs.mockk)
+                implementation(libs.mockwebserver)
                 implementation(libs.kotlinx.coroutines.test)
             }
         }

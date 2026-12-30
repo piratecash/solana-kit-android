@@ -2,6 +2,8 @@ package io.horizontalsystems.solanakit.transactions
 
 import com.solana.actions.Action
 import com.solana.api.Api
+import com.solana.core.HotAccount
+import io.horizontalsystems.solanakit.database.transaction.TransactionStorage
 import io.horizontalsystems.solanakit.models.Address
 import io.horizontalsystems.solanakit.models.FullTokenAccount
 import io.horizontalsystems.solanakit.models.FullTokenTransfer
@@ -10,7 +12,10 @@ import io.horizontalsystems.solanakit.models.MintAccount
 import io.horizontalsystems.solanakit.models.TokenAccount
 import io.horizontalsystems.solanakit.models.TokenTransfer
 import io.horizontalsystems.solanakit.models.Transaction
+import io.horizontalsystems.solanakit.network.FailoverRpcRouter
+import io.horizontalsystems.solanakit.network.RpcOutcome
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
@@ -26,20 +31,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.sol4k.Base58
+import org.sol4k.api.Blockhash
+import java.io.IOException
 import java.math.BigDecimal
 
 class TransactionManagerTest {
 
     private val api = mockk<Api>()
+    private val storage = mockk<TransactionStorage>()
+    private val router = mockk<FailoverRpcRouter>()
     private val owners = mutableMapOf<String, String?>()
     private val ownerRequests = mutableListOf<List<String>>()
 
     private val manager = TransactionManager(
         address = Address("11111111111111111111111111111111"),
-        storage = mockk(),
+        storage = storage,
         rpcAction = mockk<Action> { every { api } returns this@TransactionManagerTest.api },
         tokenAccountManager = mockk(),
-        router = mockk(),
+        router = router,
     )
 
     @Before
@@ -105,6 +114,34 @@ class TransactionManagerTest {
         val emitted = withTimeoutOrNull(1_000) { manager.splTransactionsFlow(USDT, incoming = true).first() }
 
         assertEquals(listOf(swap), emitted)
+    }
+
+    @Test
+    fun sendSol_historyAlreadyHasTransaction_keepsHistoryRow() = runBlocking {
+        acceptSend()
+        coEvery { storage.storedHashes(any()) } answers { firstArg<List<String>>().toSet() }
+
+        manager.sendSol(Address(RECIPIENT), 1_000, HotAccount())
+
+        coVerify(exactly = 0) { storage.addTransactions(any()) }
+        assertEquals(emptyList<FullTransaction>(), manager.transactionsFlow.value)
+    }
+
+    @Test
+    fun sendSol_storageFailsAfterAcceptance_returnsAndPublishesSentTransaction() = runBlocking {
+        acceptSend()
+        coEvery { storage.storedHashes(any()) } returns emptySet()
+        coEvery { storage.addTransactions(any()) } throws IOException("disk is full")
+
+        val sent = manager.sendSol(Address(RECIPIENT), 1_000, HotAccount())
+
+        assertEquals(listOf(sent), manager.transactionsFlow.value)
+        coVerify { storage.addTransactions(listOf(sent)) }
+    }
+
+    private fun acceptSend() {
+        coEvery { router.withDirectUrl<Blockhash>("getLatestBlockhash", any()) } returns Blockhash(TOKEN_MINT, 1, 2)
+        coEvery { router.broadcast(any(), any(), any()) } returns RpcOutcome.Success("signature")
     }
 
     private fun tokenTransfer(hash: String, mint: String, incoming: Boolean) = FullTokenTransfer(
